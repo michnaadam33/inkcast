@@ -18,10 +18,12 @@ import network
 import time
 import ntptime
 import gc
+import os
+import machine
 import hashlib
 import ubinascii
 import urequests
-from machine import Pin, I2C
+from machine import ADC, Pin, I2C
 
 from bme280 import BME280
 from config import (WIFI_SSID, WIFI_PASSWORD, THINGSPEAK_API_KEY,
@@ -46,6 +48,51 @@ EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 UNIX_EPOCH_OFFSET = 946684800  # MicroPython epoch starts in 2000
 
 
+# ---------------------- Log ----------------------
+# One line per wake-up in log.txt, written step by step, so a line without
+# "done" shows where the power died. Read it with: mpremote fs cat log.txt
+
+LOG_FILE = "log.txt"
+LOG_OLD = "log.old.txt"
+LOG_MAX_BYTES = 150000  # then rotated to LOG_OLD, so at most ~300 KB on flash
+
+
+def log(msg, new_line=False):
+    """Print msg and append it to the log; never raises."""
+    print(msg)
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(("\n" if new_line else " | ") + str(msg))
+    except Exception as e:
+        print("Log write error:", e)
+
+
+def rotate_log():
+    try:
+        if os.stat(LOG_FILE)[6] > LOG_MAX_BYTES:
+            os.rename(LOG_FILE, LOG_OLD)  # replaces the previous LOG_OLD
+    except OSError:
+        pass  # no log yet
+
+
+def read_vsys():
+    """Supply voltage in V. GP29 is shared with the WiFi chip: call before WiFi."""
+    try:
+        Pin(25, Pin.OUT, value=1)
+        Pin(29, Pin.IN, pull=None)
+        adc = ADC(29)
+        adc.read_u16()
+        time.sleep_ms(2)
+        return sum(adc.read_u16() for _ in range(16)) / 16 * 3 * 3.3 / 65535
+    except Exception as e:
+        print("VSYS read error:", e)
+        return 0
+
+
+def log_time():
+    log("{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d} UTC".format(*time.localtime()[:6]))
+
+
 # ---------------------- Sensors / network ----------------------
 
 def read_bme280():
@@ -55,22 +102,40 @@ def read_bme280():
         temperature, pressure, humidity = BME280(i2c).read()
         return temperature, humidity, pressure
     except Exception as e:
-        print("BME280 read error:", e)
+        log("BME280 error: {}".format(e))
         return None, None, None
 
 
-def connect_wifi(timeout_s=20):
+def connect_wifi(timeout_s=40):
+    start = time.ticks_ms()
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
     wlan.connect(WIFI_SSID, WIFI_PASSWORD)
     for _ in range(timeout_s):
         if wlan.isconnected():
             print("WiFi connected, IP:", wlan.ifconfig()[0])
+            log("wifi ok {}ms rssi={} usb={}".format(
+                time.ticks_diff(time.ticks_ms(), start), wlan.status("rssi"),
+                Pin("WL_GPIO2", Pin.IN).value()))
             return wlan
         time.sleep(1)
-    print("WiFi connection failed.")
+    log("wifi FAILED status={}".format(wlan.status()))
     wlan.active(False)
     return None
+
+
+def sync_clock(attempts=5):
+    """Set the RTC over NTP. A single lost UDP packet fails settime(), so retry."""
+    for attempt in range(1, attempts + 1):
+        try:
+            ntptime.settime()
+            log("ntp ok try={}".format(attempt))
+            log_time()
+            return True
+        except Exception as e:
+            log("ntp try {} failed: {}".format(attempt, e))
+            time.sleep(1)
+    return False
 
 
 def _hmac_sha256(key, msg):
@@ -114,7 +179,7 @@ def read_tuya(attempts=3):
             return (values["va_temperature"] / 10, values["va_humidity"],
                     values.get("battery_percentage"))
         except Exception as e:
-            print("Tuya attempt {} failed: {}".format(attempt, e))
+            log("tuya try {} failed: {}".format(attempt, e))
             time.sleep(1)
     return None, None, None
 
@@ -127,10 +192,10 @@ def send_to_thingspeak(*fields):
     url = "http://api.thingspeak.com/update?api_key={}&{}".format(THINGSPEAK_API_KEY, params)
     try:
         r = urequests.get(url)
-        print("ThingSpeak response:", r.status_code, r.text)
+        log("thingspeak {} {}".format(r.status_code, r.text))
         r.close()
     except Exception as e:
-        print("ThingSpeak upload error:", e)
+        log("thingspeak error: {}".format(e))
 
 
 # ---------------------- e-Paper display ----------------------
@@ -224,9 +289,9 @@ def update_display(t_in, hum_in, pressure, t_out, hum_out):
 
         epd.display(epd.buffer)
         epd.sleep()
-        print("e-Paper display updated.")
+        log("display ok")
     except Exception as e:
-        print("e-Paper display error:", e)
+        log("display error: {}".format(e))
 
 
 # ---------------------- Main cycle ----------------------
@@ -243,18 +308,18 @@ def signal_done(done):
 def main():
     done = Pin(DONE_PIN, Pin.OUT, value=0)
 
+    rotate_log()
+    log("boot vsys={:.2f}V reset={}".format(read_vsys(), machine.reset_cause()), new_line=True)
+
     t_in, hum_in, pressure = read_bme280()
     t_out = hum_out = battery = None
 
     wlan = connect_wifi()
     if wlan:
-        try:
-            ntptime.settime()  # Tuya request signatures need the correct time
+        if sync_clock():  # Tuya request signatures need the correct time
             t_out, hum_out, battery = read_tuya()
-        except Exception as e:
-            print("NTP error:", e)
 
-        print("In: {} / {}  Pressure: {}  Out: {} / {}  Battery: {}".format(
+        log("in={} / {} p={} out={} / {} bat={}".format(
             t_in, hum_in, pressure, t_out, hum_out, battery))
         send_to_thingspeak(t_in, hum_in, pressure, t_out, hum_out, battery)
         wlan.disconnect()
@@ -262,7 +327,7 @@ def main():
 
     update_display(t_in, hum_in, pressure, t_out, hum_out)
 
-    print("Cycle finished - signalling DONE to TPL5110.")
+    log("done {}ms".format(time.ticks_ms()))
     signal_done(done)
 
 

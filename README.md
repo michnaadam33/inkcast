@@ -132,6 +132,18 @@ mpremote run main.py
 Without the TPL5110 attached the program finishes the cycle and then keeps
 pulsing the DONE pin forever – press `Ctrl+C` to stop it.
 
+## Log
+
+Every wake-up adds one line to `log.txt` on the Pico: supply voltage, WiFi,
+NTP, Tuya, ThingSpeak and display results. A line without `done` at the end
+means the power was lost during that step.
+
+```sh
+mpremote fs cat log.txt
+```
+
+At 150 KB the file is rotated to `log.old.txt`.
+
 ## Notes
 
 - **Pressure** is the absolute (station) pressure, not adjusted to sea level,
